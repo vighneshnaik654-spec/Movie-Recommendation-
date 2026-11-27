@@ -23,23 +23,22 @@ async def enrich_cards(cards: List[dict]) -> List[dict]:
             genres=c.get('genres')
         )
         c['poster_url'] = meta['poster_url']
-        c['overview'] = meta['overview']
+        c['overview'] = meta.get('overview', '')
         return c
 
     return await asyncio.gather(*[_enrich_single(c) for c in cards])
 
 
 @router.get("/feed")
-async def get_balanced_feed(
-    genres: Optional[str] = Query(None, description="Comma-separated genres for guest users"),
+async def get_recommendation_feed(
+    genres: Optional[str] = Query(None, description="Comma-separated genres"),
+    count: int = Query(20, ge=10, le=40),
     user: Optional[Dict[str, Any]] = Depends(get_current_user),
     engine: HybridMovieRecommender = Depends(get_recommender)
 ):
     """
-    Primary 50/50 Balanced Recommendation Feed:
-    - 50% Long-Tail Discoveries (10 films)
-    - 50% Highly Rated Movies (10 films)
-    - Zero duplicates across groups
+    Primary recommendation feed — long-tail focused, naturally mixed.
+    Returns a single list of movies with no algorithm labels.
     """
     user_genres = []
     user_ratings = {}
@@ -64,84 +63,29 @@ async def get_balanced_feed(
     if not user_genres and not user_favs:
         user_genres = ["Sci-Fi", "Drama", "Thriller"]
 
-    feed_data = engine.get_balanced_50_50_recommendations(
+    recommendations = engine.get_long_tail_recommendations(
         user_genres=user_genres,
         user_ratings=user_ratings,
         user_favourite_ids=user_favs,
         user_watched_ids=user_watched,
-        target_count=20
+        target_count=count
     )
 
-    enriched_tail, enriched_high, enriched_mixed = await asyncio.gather(
-        enrich_cards(feed_data["long_tail_discoveries"]),
-        enrich_cards(feed_data["highly_rated_movies"]),
-        enrich_cards(feed_data["mixed_feed"])
-    )
+    enriched = await enrich_cards(recommendations)
 
     return {
-        "long_tail_discoveries": enriched_tail,
-        "highly_rated_movies": enriched_high,
-        "mixed_feed": enriched_mixed
+        "recommendations": enriched,
+        "mixed_feed": enriched  # backward compat
     }
-
-
-@router.get("/long-tail")
-async def get_long_tail_only(
-    genres: Optional[str] = Query(None),
-    user: Optional[Dict[str, Any]] = Depends(get_current_user),
-    engine: HybridMovieRecommender = Depends(get_recommender)
-):
-    """
-    Dedicated Long-Tail Discoveries feed.
-    """
-    user_genres = user.get("genres", []) if user else []
-    if genres:
-        user_genres = list(set(user_genres + [g.strip() for g in genres.split(",") if g.strip()]))
-    if not user_genres:
-        user_genres = ["Sci-Fi", "Drama", "Thriller"]
-
-    res = engine.get_balanced_50_50_recommendations(
-        user_genres=user_genres,
-        user_ratings={},
-        user_favourite_ids=[],
-        user_watched_ids=[],
-        target_count=24
-    )
-    return await enrich_cards(res["long_tail_discoveries"])
-
-
-@router.get("/highly-rated")
-async def get_highly_rated_only(
-    genres: Optional[str] = Query(None),
-    user: Optional[Dict[str, Any]] = Depends(get_current_user),
-    engine: HybridMovieRecommender = Depends(get_recommender)
-):
-    """
-    Dedicated Highly Rated Movies feed.
-    """
-    user_genres = user.get("genres", []) if user else []
-    if genres:
-        user_genres = list(set(user_genres + [g.strip() for g in genres.split(",") if g.strip()]))
-    if not user_genres:
-        user_genres = ["Drama", "Sci-Fi", "Crime"]
-
-    res = engine.get_balanced_50_50_recommendations(
-        user_genres=user_genres,
-        user_ratings={},
-        user_favourite_ids=[],
-        user_watched_ids=[],
-        target_count=24
-    )
-    return await enrich_cards(res["highly_rated_movies"])
 
 
 @router.get("/genre/{genre}")
 async def get_by_genre(
     genre: str,
-    top_k: int = Query(12, ge=4, le=30),
+    top_k: int = Query(30, ge=4, le=60),
     engine: HybridMovieRecommender = Depends(get_recommender)
 ):
-    results = engine.get_underrated_movies(genre=genre, min_quality=3.5, top_k=top_k)
+    results = engine.get_underrated_movies(genre=genre, min_quality=3.0, top_k=top_k)
     return await enrich_cards(results)
 
 

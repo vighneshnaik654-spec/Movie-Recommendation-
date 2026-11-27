@@ -87,7 +87,7 @@ export default function Navbar({ activeTab, setActiveTab, onOpenAuth, onOpenOnbo
           <button
             onClick={() => setActiveTab('genres')}
             className={`px-3 py-1.5 rounded-md transition-colors ${
-              activeTab === 'genres' 
+              activeTab === 'genres' || activeTab === 'genre-detail'
                 ? 'text-[#F5F5F5] bg-[#222222]' 
                 : 'text-[#A3A3A3] hover:text-[#F5F5F5] hover:bg-[#1C1C1C]'
             }`}
@@ -177,7 +177,7 @@ export default function Navbar({ activeTab, setActiveTab, onOpenAuth, onOpenOnbo
                       <div className="min-w-0 flex-1">
                         <p className="text-xs font-semibold text-[#F5F5F5] truncate">{m.clean_title}</p>
                         <p className="text-[11px] text-[#A3A3A3] mt-0.5">
-                          {m.year} • ★ {m.bayesian_rating?.toFixed(1) || m.avg_rating?.toFixed(1)}
+                          {m.year} • ★ {(((m.bayesian_rating || m.avg_rating || 0) * 2)).toFixed(1)}/10
                         </p>
                       </div>
                     </div>

@@ -10,7 +10,7 @@ export default function MovieDetailsModal({ movie, onClose, onSelectRelated }) {
 
   const isFav = favourites.has(movie.movieId);
   const isWatched = watched.has(movie.movieId);
-  const userRating = ratings[movie.movieId] || 0;
+  const userRating10 = Math.round((ratings[movie.movieId] || 0) * 2);
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm animate-fade-in">
@@ -49,9 +49,9 @@ export default function MovieDetailsModal({ movie, onClose, onSelectRelated }) {
               <div className="flex items-center gap-1.5 bg-[#1C1C1C] px-3 py-1.5 rounded-md border border-[#333333]">
                 <Star className="w-4 h-4 text-[#D4A373] fill-[#D4A373]" />
                 <span className="font-bold text-[#F5F5F5] text-sm">
-                  {(movie.bayesian_rating || movie.avg_rating || 0).toFixed(1)}
+                  {((movie.bayesian_rating || movie.avg_rating || 0) * 2).toFixed(1)}
                 </span>
-                <span className="text-[#737373]">/5.0</span>
+                <span className="text-[#737373]">/10</span>
               </div>
 
               <div className="text-[#888888]">
@@ -89,26 +89,32 @@ export default function MovieDetailsModal({ movie, onClose, onSelectRelated }) {
                 </button>
               </div>
 
-              {/* User Rating Widget */}
-              <div className="flex items-center gap-1 pl-2 border-l border-[#353535]">
-                <span className="text-[11px] text-[#888888] mr-1">Rate:</span>
-                {[1, 2, 3, 4, 5].map((star) => (
+              {/* User Rating Widget (Scale of 10) */}
+              <div className="flex items-center gap-0.5 pl-2 border-l border-[#353535]">
+                <span className="text-[11px] text-[#888888] mr-1.5">Rate:</span>
+                {[1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map((score) => (
                   <button
-                    key={star}
-                    onMouseEnter={() => setHoverRating(star)}
+                    key={score}
+                    title={`${score}/10`}
+                    onMouseEnter={() => setHoverRating(score)}
                     onMouseLeave={() => setHoverRating(0)}
-                    onClick={() => setMovieRating(movie.movieId, star)}
+                    onClick={() => setMovieRating(movie.movieId, score / 2)}
                     className="p-0.5 hover:scale-110 transition-transform"
                   >
                     <Star
-                      className={`w-4 h-4 ${
-                        (hoverRating || userRating) >= star 
+                      className={`w-3.5 h-3.5 ${
+                        (hoverRating || userRating10) >= score 
                           ? 'text-[#D4A373] fill-[#D4A373]' 
                           : 'text-[#444444]'
                       }`}
                     />
                   </button>
                 ))}
+                {(hoverRating || userRating10) > 0 && (
+                  <span className="text-[11px] font-semibold text-[#D4A373] ml-1.5">
+                    {hoverRating || userRating10}/10
+                  </span>
+                )}
               </div>
             </div>
           </div>
@@ -150,7 +156,7 @@ export default function MovieDetailsModal({ movie, onClose, onSelectRelated }) {
                         {sim.clean_title}
                       </p>
                       <p className="text-[10px] text-[#737373] mt-0.5">
-                        ★ {sim.bayesian_rating?.toFixed(1) || sim.avg_rating?.toFixed(1)}
+                        ★ {(((sim.bayesian_rating || sim.avg_rating || 0) * 2)).toFixed(1)}/10
                       </p>
                     </div>
                   </div>

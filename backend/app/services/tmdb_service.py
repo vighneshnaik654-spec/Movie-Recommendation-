@@ -1,30 +1,69 @@
 import os
+import re
 import sqlite3
 import urllib.parse
-import urllib.request
-import json
 import asyncio
 from typing import Optional, Dict, Any, List
 import httpx
+import pandas as pd
 from app.config import settings
 
 CACHE_DB_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data", "poster_cache.db")
 
 
+def _normalize_title(title: str) -> str:
+    """
+    Normalizes MovieLens titles:
+    - Strips parenthetical foreign/alt titles e.g. 'Gladiators, The (Gladiatorerna)' -> 'Gladiators, The'
+    - Moves trailing articles ', The', ', A', ', An' to the front -> 'The Gladiators'
+    """
+    no_paren = re.sub(r'\s*\([^)]*\)', '', str(title)).strip()
+    for art in (", The", ", A", ", An"):
+        if no_paren.endswith(art):
+            no_paren = f"{art[2:]} {no_paren[:-len(art)].strip()}"
+            break
+    return no_paren
+
+
+def _title_matches(query_title: str, candidate_title: str) -> bool:
+    """
+    Verifies that a Wikipedia search result title actually corresponds to the movie
+    to prevent assigning an unrelated film's poster.
+    """
+    q_clean = re.sub(r'[^a-z0-9\s]', '', query_title.lower()).strip()
+    c_clean = re.sub(r'\([^)]*\)', '', candidate_title.lower())
+    c_clean = re.sub(r'[^a-z0-9\s]', '', c_clean).strip()
+    if not q_clean or not c_clean:
+        return False
+    if q_clean == c_clean or q_clean in c_clean or c_clean in q_clean:
+        return True
+    q_words = [w for w in q_clean.split() if len(w) > 2]
+    c_words = set(c_clean.split())
+    if not q_words:
+        return False
+    overlap = sum(1 for w in q_words if w in c_words)
+    return (overlap / len(q_words)) >= 0.8
+
+
 class PosterService:
     """
     Retrieves authentic movie posters and metadata.
-    Primary sources:
-    1. Persistent SQLite Cache (instant 0ms response for previously fetched films)
-    2. Wikipedia / Wikimedia REST API (official high-res theatrical posters for thousands of films)
-    3. TMDB API (when API key is provided)
-    4. Clean, understated cinematic portrait fallback card (NO oversized play icons).
+    Sources (in priority order):
+    1. In-memory cache
+    2. SQLite cache (poster_cache.db)
+    3. TMDB API via links.csv movieId -> tmdbId mapping (when TMDB_API_KEY is set)
+    4. TMDB API via title search (when TMDB_API_KEY is set)
+    5. Wikipedia REST summary + verified Wikipedia search (handles normalized titles & fair-use posters)
+    6. Clean dark charcoal SVG fallback with movie title (never random/unrelated posters)
     """
 
     def __init__(self, tmdb_api_key: Optional[str] = None):
         self.tmdb_api_key = tmdb_api_key or settings.TMDB_API_KEY
         self.memory_cache: Dict[int, Dict[str, Any]] = {}
+        self.tmdb_id_map: Dict[int, int] = {}
+        self._wiki_sem = asyncio.Semaphore(8)
         self._init_sqlite_cache()
+        self._load_links_csv()
 
     def _init_sqlite_cache(self):
         os.makedirs(os.path.dirname(CACHE_DB_PATH), exist_ok=True)
@@ -40,6 +79,20 @@ class PosterService:
             """)
         conn.close()
 
+    def _load_links_csv(self):
+        links_path = os.path.join(settings.DATA_RAW_DIR, "links.csv")
+        if os.path.exists(links_path):
+            try:
+                df = pd.read_csv(links_path)
+                for _, row in df.iterrows():
+                    mid = int(row['movieId'])
+                    tmdb = row.get('tmdbId')
+                    if pd.notnull(tmdb):
+                        self.tmdb_id_map[mid] = int(tmdb)
+                print(f"Loaded {len(self.tmdb_id_map)} TMDB ID mappings from links.csv")
+            except Exception as e:
+                print(f"Warning: Could not load links.csv: {e}")
+
     def _get_from_db(self, movie_id: int) -> Optional[Dict[str, Any]]:
         try:
             conn = sqlite3.connect(CACHE_DB_PATH)
@@ -47,7 +100,7 @@ class PosterService:
             cur.execute("SELECT poster_url, backdrop_url, overview FROM movie_posters WHERE movie_id = ?", (movie_id,))
             row = cur.fetchone()
             conn.close()
-            if row:
+            if row and row[0] and row[0].startswith("http"):
                 return {
                     "poster_url": row[0],
                     "backdrop_url": row[1],
@@ -70,26 +123,126 @@ class PosterService:
             pass
 
     def get_clean_fallback_poster(self, clean_title: str, year: Optional[int] = None, genres: Optional[list] = None) -> str:
-        """
-        Creates an understated, elegant dark charcoal fallback card with title and release year.
-        No giant play icons or bright gradients.
-        """
         year_str = f"({year})" if year else ""
-        genre_str = " • ".join((genres or [])[:2]).upper() if genres else "CINEMA"
-        display_title = (clean_title[:30] + "...") if len(clean_title) > 32 else clean_title
+        display_title = (clean_title[:28] + "...") if len(clean_title) > 30 else clean_title
+        display_title = display_title.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("'", "&apos;").replace('"', "&quot;")
 
         svg = f"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 500 750" width="100%" height="100%">
-          <rect width="500" height="750" fill="#1C1C1C" />
-          <rect x="25" y="25" width="450" height="700" fill="none" stroke="#2D2D2D" stroke-width="2" />
-          <line x1="60" y1="520" x2="440" y2="520" stroke="#3D3D3D" stroke-width="1" />
-          <text x="250" y="380" font-family="'Cinzel', Georgia, serif" font-size="48" font-weight="bold" fill="#3A3A3A" text-anchor="middle">FILM</text>
-          <text x="250" y="565" font-family="system-ui, -apple-system, sans-serif" font-size="24" font-weight="700" fill="#F5F5F5" text-anchor="middle">{display_title}</text>
-          <text x="250" y="605" font-family="system-ui, -apple-system, sans-serif" font-size="18" fill="#888888" text-anchor="middle">{year_str}</text>
-          <text x="250" y="650" font-family="system-ui, -apple-system, sans-serif" font-size="14" font-weight="600" fill="#D4A373" text-anchor="middle" letter-spacing="2">{genre_str}</text>
+          <defs>
+            <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0%" stop-color="#1a1a1a"/>
+              <stop offset="100%" stop-color="#111111"/>
+            </linearGradient>
+          </defs>
+          <rect width="500" height="750" fill="url(#bg)"/>
+          <rect x="20" y="20" width="460" height="710" rx="4" fill="none" stroke="#2a2a2a" stroke-width="1"/>
+          <text x="250" y="370" font-family="system-ui, -apple-system, sans-serif" font-size="22" font-weight="700" fill="#E5E5E5" text-anchor="middle">{display_title}</text>
+          <text x="250" y="405" font-family="system-ui, -apple-system, sans-serif" font-size="16" fill="#888888" text-anchor="middle">{year_str}</text>
         </svg>"""
-        
         encoded = urllib.parse.quote(svg)
         return f"data:image/svg+xml;utf8,{encoded}"
+
+    async def _fetch_tmdb_by_id(self, tmdb_id: int) -> Optional[Dict[str, Any]]:
+        if not self.tmdb_api_key:
+            return None
+        try:
+            async with httpx.AsyncClient(timeout=4.0) as client:
+                url = f"https://api.themoviedb.org/3/movie/{tmdb_id}"
+                res = await client.get(url, params={"api_key": self.tmdb_api_key})
+                if res.status_code == 200:
+                    data = res.json()
+                    if data.get("poster_path"):
+                        return {
+                            "poster_url": f"https://image.tmdb.org/t/p/w500{data['poster_path']}",
+                            "backdrop_url": f"https://image.tmdb.org/t/p/w1280{data['backdrop_path']}" if data.get("backdrop_path") else None,
+                            "overview": data.get("overview")
+                        }
+        except Exception:
+            pass
+        return None
+
+    async def _fetch_tmdb_by_search(self, clean_title: str, year: Optional[int] = None) -> Optional[Dict[str, Any]]:
+        if not self.tmdb_api_key:
+            return None
+        try:
+            async with httpx.AsyncClient(timeout=4.0) as client:
+                params = {"api_key": self.tmdb_api_key, "query": clean_title}
+                if year:
+                    params["year"] = str(year)
+                res = await client.get("https://api.themoviedb.org/3/search/movie", params=params)
+                if res.status_code == 200:
+                    results = res.json().get("results", [])
+                    if results and results[0].get("poster_path"):
+                        top = results[0]
+                        return {
+                            "poster_url": f"https://image.tmdb.org/t/p/w500{top['poster_path']}",
+                            "backdrop_url": f"https://image.tmdb.org/t/p/w1280{top['backdrop_path']}" if top.get("backdrop_path") else None,
+                            "overview": top.get("overview")
+                        }
+        except Exception:
+            pass
+        return None
+
+    async def _wiki_summary(self, client: httpx.AsyncClient, slug: str, headers: dict) -> Optional[Dict[str, Any]]:
+        try:
+            encoded_slug = urllib.parse.quote(slug.replace(" ", "_"))
+            wiki_url = f"https://en.wikipedia.org/api/rest_v1/page/summary/{encoded_slug}"
+            res = await client.get(wiki_url, headers=headers)
+            if res.status_code == 200:
+                data = res.json()
+                thumb = data.get("thumbnail", {}).get("source")
+                if thumb and "upload.wikimedia.org" in thumb:
+                    return {
+                        "poster_url": thumb,
+                        "overview": data.get("extract")
+                    }
+        except Exception:
+            pass
+        return None
+
+    async def _fetch_wikipedia_poster(self, clean_title: str, year: Optional[int] = None) -> Optional[Dict[str, Any]]:
+        norm_title = _normalize_title(clean_title)
+        titles_to_try = [norm_title]
+        if clean_title != norm_title:
+            titles_to_try.append(clean_title)
+
+        slug_candidates: List[str] = []
+        for t in titles_to_try:
+            if year:
+                slug_candidates.append(f"{t} ({year} film)")
+            slug_candidates.append(f"{t} (film)")
+            slug_candidates.append(t)
+
+        headers = {"User-Agent": "CineTailDiscovery/1.0 (contact@cinetail.local)"}
+
+        async with self._wiki_sem:
+            async with httpx.AsyncClient(timeout=4.0, follow_redirects=True) as client:
+                # 1. Direct REST summary lookup
+                for slug in slug_candidates:
+                    hit = await self._wiki_summary(client, slug, headers)
+                    if hit:
+                        return hit
+
+                # 2. Verified Wikipedia search -> REST summary
+                try:
+                    q = f'"{norm_title}" {year} film' if year else f'"{norm_title}" film'
+                    search_url = "https://en.wikipedia.org/w/api.php"
+                    res = await client.get(
+                        search_url,
+                        params={"action": "query", "list": "search", "srsearch": q, "srlimit": 5, "format": "json"},
+                        headers=headers
+                    )
+                    if res.status_code == 200:
+                        items = res.json().get("query", {}).get("search", [])
+                        for item in items:
+                            page_title = item.get("title", "")
+                            if _title_matches(norm_title, page_title):
+                                hit = await self._wiki_summary(client, page_title, headers)
+                                if hit:
+                                    return hit
+                except Exception:
+                    pass
+        return None
 
     async def fetch_movie_metadata(
         self,
@@ -98,10 +251,6 @@ class PosterService:
         year: Optional[int] = None,
         genres: Optional[list] = None
     ) -> Dict[str, Any]:
-        """
-        Fetches official poster image. Checks in-memory cache, then SQLite cache,
-        then queries Wikipedia/Wikimedia REST API and TMDB API.
-        """
         if movie_id in self.memory_cache:
             return self.memory_cache[movie_id]
 
@@ -112,69 +261,37 @@ class PosterService:
 
         fallback_poster = self.get_clean_fallback_poster(clean_title, year, genres)
         genre_desc = ", ".join(genres or ['film'])
-        default_overview = f"A notable work in {genre_desc}, appreciated by cinema audiences for its thematic direction."
+        default_overview = f"A notable work in {genre_desc}."
 
-        found_poster = None
-        found_backdrop = None
-        found_overview = default_overview
+        norm_title = _normalize_title(clean_title)
+        found = None
 
-        # 1. Try TMDB if key configured
-        if self.tmdb_api_key:
-            try:
-                async with httpx.AsyncClient(timeout=3.5) as client:
-                    q_params = {"api_key": self.tmdb_api_key, "query": clean_title}
-                    if year:
-                        q_params["year"] = str(year)
-                    res = await client.get("https://api.themoviedb.org/3/search/movie", params=q_params)
-                    if res.status_code == 200:
-                        results = res.json().get("results", [])
-                        if results:
-                            top = results[0]
-                            if top.get("poster_path"):
-                                found_poster = f"https://image.tmdb.org/t/p/w500{top['poster_path']}"
-                            if top.get("backdrop_path"):
-                                found_backdrop = f"https://image.tmdb.org/t/p/w1280{top['backdrop_path']}"
-                            if top.get("overview"):
-                                found_overview = top["overview"]
-            except Exception:
-                pass
+        # 1. TMDB by direct ID (links.csv)
+        tmdb_id = self.tmdb_id_map.get(movie_id)
+        if tmdb_id:
+            found = await self._fetch_tmdb_by_id(tmdb_id)
 
-        # 2. If no TMDB poster, resolve real theatrical poster from Wikipedia/Wikimedia Commons
-        if not found_poster:
-            slug_candidates = [
-                f"{clean_title} (film)",
-                f"{clean_title} ({year} film)" if year else None,
-                clean_title
-            ]
-            async with httpx.AsyncClient(timeout=3.0) as client:
-                headers = {"User-Agent": "CineTailDiscovery/1.0 (contact@cinetail.local)"}
-                for slug in slug_candidates:
-                    if not slug:
-                        continue
-                    try:
-                        encoded_slug = urllib.parse.quote(slug.replace(" ", "_"))
-                        wiki_url = f"https://en.wikipedia.org/api/rest_v1/page/summary/{encoded_slug}"
-                        res = await client.get(wiki_url, headers=headers)
-                        if res.status_code == 200:
-                            data = res.json()
-                            thumb = data.get("thumbnail", {}).get("source")
-                            if thumb and ("upload.wikimedia.org" in thumb):
-                                found_poster = thumb
-                                if data.get("extract"):
-                                    found_overview = data["extract"]
-                                break
-                    except Exception:
-                        pass
+        # 2. TMDB by title search
+        if not found:
+            found = await self._fetch_tmdb_by_search(norm_title, year)
 
-        final_poster = found_poster or fallback_poster
+        # 3. Wikipedia (normalized slugs + verified search)
+        if not found:
+            found = await self._fetch_wikipedia_poster(clean_title, year)
+
+        final_poster = (found or {}).get("poster_url", fallback_poster)
+        final_backdrop = (found or {}).get("backdrop_url")
+        final_overview = (found or {}).get("overview") or default_overview
+
         meta = {
             "poster_url": final_poster,
-            "backdrop_url": found_backdrop,
-            "overview": found_overview
+            "backdrop_url": final_backdrop,
+            "overview": final_overview
         }
 
-        # Cache in SQLite and memory
-        self._save_to_db(movie_id, final_poster, found_backdrop, found_overview)
+        # Only persist real HTTP URLs in SQLite so future lookups can retry if needed
+        if final_poster.startswith("http"):
+            self._save_to_db(movie_id, final_poster, final_backdrop, final_overview)
         self.memory_cache[movie_id] = meta
         return meta
 

@@ -10,11 +10,9 @@ from app.engine.reranker import PersonalizedReranker
 
 class HybridMovieRecommender:
     """
-    Two-Stage Hybrid Movie Recommendation Engine supporting:
-    - Balanced 50/50 Distribution:
-      1. Long-Tail Discoveries (50%): Lesser-known, underrated films with strong rating quality
-      2. Highly Rated Movies (50%): Acclaimed cinematic achievements with strong community consensus
-    - Zero technical jargon exposed to users
+    Hybrid Movie Recommendation Engine centered on long-tail discovery.
+    All 27K+ movies are browsable. Recommendations focus on long-tail discovery
+    with a balanced mix of hidden gems and acclaimed films.
     """
 
     MOOD_MAPPINGS = {
@@ -43,6 +41,38 @@ class HybridMovieRecommender:
             m_dict = row.to_dict()
             self.movies_by_id[int(row['movieId'])] = m_dict
 
+        # Build genre index for fast genre browsing
+        self.genre_index: Dict[str, List[int]] = {}
+        for mid, m in self.movies_by_id.items():
+            for g in m.get('genres_list', []):
+                if g not in self.genre_index:
+                    self.genre_index[g] = []
+                self.genre_index[g].append(mid)
+
+        # Build Indian cinema virtual category from tags and well-known Indian film titles
+        indian_tag_pattern = r'\b(bollywood|hindi|tamil|telugu|malayalam|bengali|marathi|punjabi|kannada|satyajit ray|mani ratnam|aamir khan|shah rukh khan|salman khan|hrithik roshan|anurag kashyap|indian cinema|indian film|india)\b'
+        indian_title_pattern = r'\b(lagaan|sholay|dilwale|dangal|3 idiots|swades|rang de basanti|taare zameen|pather panchali|aparajito|apur sansar|charulata|jalsaghar|slumdog millionaire|monsoon wedding|salaam bombay|gandhi|barfi|andhadhun|baahubali|bahubali|drishyam|kahaani|tumbbad|udaan|masaan|gangs of wasseypur|devdas|kabhi khushi|kal ho naa ho|chak de|zindagi na milegi|rockstar|haider|omkara|maqbool|black friday|satya)\b'
+        indian_mask = (
+            self.movies_df['tags_string'].fillna('').str.lower().str.contains(indian_tag_pattern, regex=True) |
+            self.movies_df['clean_title'].fillna('').str.lower().str.contains(indian_title_pattern, regex=True)
+        )
+        # Exclude false positives like Indiana Jones
+        indian_mask = indian_mask & (~self.movies_df['clean_title'].fillna('').str.lower().str.contains('indiana', regex=False))
+        self.indian_movie_ids = set(self.movies_df[indian_mask]['movieId'].astype(int).tolist())
+        self.genre_index["Indian"] = list(self.indian_movie_ids)
+        print(f"Indexed {len(self.indian_movie_ids)} Indian cinema titles")
+
+        # Compute popularity percentiles for proper classification
+        rating_counts = self.movies_df['rating_count'].values
+        self.p25 = float(np.percentile(rating_counts[rating_counts > 0], 25)) if len(rating_counts[rating_counts > 0]) > 0 else 1
+        self.p50 = float(np.percentile(rating_counts[rating_counts > 0], 50)) if len(rating_counts[rating_counts > 0]) > 0 else 5
+        self.p75 = float(np.percentile(rating_counts[rating_counts > 0], 75)) if len(rating_counts[rating_counts > 0]) > 0 else 50
+        self.p90 = float(np.percentile(rating_counts[rating_counts > 0], 90)) if len(rating_counts[rating_counts > 0]) > 0 else 200
+        print(f"Popularity thresholds: p25={self.p25}, p50={self.p50}, p75={self.p75}, p90={self.p90}")
+
+        self.total_movies = len(self.movies_by_id)
+        print(f"Total movies in catalog: {self.total_movies}")
+
         # Initialize Content-Based engine
         self.content_engine = ContentBasedRecommender(self.movies_df)
 
@@ -68,23 +98,36 @@ class HybridMovieRecommender:
     def get_movie_by_id(self, movie_id: int) -> Optional[Dict[str, Any]]:
         return self.movies_by_id.get(movie_id)
 
-    def search_movies(self, query: str, limit: int = 15) -> List[Dict[str, Any]]:
+    def search_movies(self, query: str, limit: int = 20) -> List[Dict[str, Any]]:
         q = str(query).strip().lower()
         if not q:
             return []
 
-        matches = []
+        exact = []
+        starts = []
+        contains = []
         for mid, m in self.movies_by_id.items():
-            if q in str(m.get('clean_title', '')).lower() or q in str(m.get('title', '')).lower():
-                matches.append(self._format_movie_card(m))
-                if len(matches) >= limit:
-                    break
-        return matches
+            ct = str(m.get('clean_title', '')).lower()
+            t = str(m.get('title', '')).lower()
+            if ct == q or t == q:
+                exact.append(self._format_movie_card(m))
+            elif ct.startswith(q) or t.startswith(q):
+                starts.append(self._format_movie_card(m))
+            elif q in ct or q in t:
+                contains.append(self._format_movie_card(m))
+            if len(exact) + len(starts) + len(contains) >= limit * 3:
+                break
+
+        # Sort each group by bayesian rating descending
+        for lst in [exact, starts, contains]:
+            lst.sort(key=lambda x: x.get('bayesian_rating', 0), reverse=True)
+
+        result = exact + starts + contains
+        return result[:limit]
 
     def _format_movie_card(self, m: Dict[str, Any]) -> Dict[str, Any]:
         """
-        Formats movie cards cleanly with audience ratings, release year, genres,
-        and popularity, WITHOUT any technical algorithm badges.
+        Formats movie cards cleanly — NO algorithm badges, NO classification labels.
         """
         return {
             "movieId": int(m['movieId']),
@@ -96,22 +139,144 @@ class HybridMovieRecommender:
             "bayesian_rating": float(m.get('bayesian_rating', 0.0)),
             "rating_count": int(m.get('rating_count', 0)),
             "popularity_score": float(m.get('popularity_score', 0.0)),
-            "is_underrated": bool(m.get('is_underrated', False))
         }
 
-    def get_balanced_50_50_recommendations(
+    # ----------------------------------------------------------------
+    # BROWSE: Full catalog access (20K+ movies)
+    # ----------------------------------------------------------------
+
+    def browse_catalog(
+        self,
+        genre: Optional[str] = None,
+        min_rating: float = 0.0,
+        min_year: Optional[int] = None,
+        max_year: Optional[int] = None,
+        sort_by: str = "recommended",
+        page: int = 1,
+        page_size: int = 40
+    ) -> Dict[str, Any]:
+        """
+        Browse the full movie catalog with filters, sorting, and pagination.
+        Default sort ('recommended') interleaves long-tail/mid-tail gems with popular
+        acclaimed films so Discover and Genre pages are always a balanced mix.
+        """
+        df = self.movies_df.copy()
+
+        # Apply filters
+        if genre:
+            if genre.lower() == "indian":
+                df = df[df['movieId'].isin(self.indian_movie_ids)]
+            else:
+                df = df[df['genres_list'].apply(lambda gl: genre in gl)]
+        if min_rating > 0:
+            df = df[df['bayesian_rating'] >= min_rating]
+        if min_year:
+            df = df[df['year'] >= min_year]
+        if max_year:
+            df = df[df['year'] <= max_year]
+
+        total = len(df)
+
+        if sort_by == "recommended":
+            # Split into lesser-known (long-tail / mid-tail) and popular pools
+            tail_mask = (df['rating_count'] < self.p75) | (df['long_tail_category'].isin(['LONG_TAIL', 'MID_TAIL']))
+            tail_df = df[tail_mask].sort_values(by=['discovery_score', 'bayesian_rating'], ascending=[False, False])
+            pop_df = df[~tail_mask].sort_values(by=['bayesian_rating', 'rating_count'], ascending=[False, False])
+
+            tail_records = tail_df.to_dict('records')
+            pop_records = pop_df.to_dict('records')
+
+            # Interleave: 60% long-tail (3) / 40% popular (2) pattern per 5 movies
+            ordered = []
+            t_idx, p_idx = 0, 0
+            while t_idx < len(tail_records) or p_idx < len(pop_records):
+                for _ in range(3):
+                    if t_idx < len(tail_records):
+                        ordered.append(tail_records[t_idx])
+                        t_idx += 1
+                for _ in range(2):
+                    if p_idx < len(pop_records):
+                        ordered.append(pop_records[p_idx])
+                        p_idx += 1
+
+            start = (page - 1) * page_size
+            end = start + page_size
+            movies = [self._format_movie_card(m) for m in ordered[start:end]]
+        else:
+            # Explicit user sort
+            if sort_by == "rating":
+                df = df.sort_values('bayesian_rating', ascending=False)
+            elif sort_by == "popularity":
+                df = df.sort_values('popularity_score', ascending=False)
+            elif sort_by == "year_desc":
+                df = df.sort_values('year', ascending=False, na_position='last')
+            elif sort_by == "year_asc":
+                df = df.sort_values('year', ascending=True, na_position='last')
+            elif sort_by == "rating_count":
+                df = df.sort_values('rating_count', ascending=False)
+            else:
+                df = df.sort_values('bayesian_rating', ascending=False)
+
+            start = (page - 1) * page_size
+            end = start + page_size
+            page_df = df.iloc[start:end]
+            movies = [self._format_movie_card(row.to_dict()) for _, row in page_df.iterrows()]
+
+        return {
+            "movies": movies,
+            "total": total,
+            "page": page,
+            "page_size": page_size,
+            "total_pages": (total + page_size - 1) // page_size
+        }
+
+    def get_movies_by_genre(
+        self,
+        genre: str,
+        sort_by: str = "recommended",
+        min_rating: float = 0.0,
+        page: int = 1,
+        page_size: int = 40
+    ) -> Dict[str, Any]:
+        """
+        Returns ALL movies for a genre (not just underrated), paginated and sortable.
+        """
+        return self.browse_catalog(
+            genre=genre,
+            min_rating=min_rating,
+            sort_by=sort_by,
+            page=page,
+            page_size=page_size
+        )
+
+    def get_all_genres_with_counts(self) -> List[Dict[str, Any]]:
+        """Returns all genres with movie counts."""
+        result = []
+        for genre, movie_ids in sorted(self.genre_index.items()):
+            if genre and genre != "(no genres listed)":
+                result.append({
+                    "name": genre,
+                    "count": len(movie_ids)
+                })
+        result.sort(key=lambda x: x['count'], reverse=True)
+        return result
+
+    # ----------------------------------------------------------------
+    # RECOMMENDATIONS: Long-tail focused with balanced mix
+    # ----------------------------------------------------------------
+
+    def get_long_tail_recommendations(
         self,
         user_genres: List[str],
         user_ratings: Dict[int, float],
         user_favourite_ids: List[int],
         user_watched_ids: List[int],
         target_count: int = 20
-    ) -> Dict[str, List[Dict[str, Any]]]:
+    ) -> List[Dict[str, Any]]:
         """
-        Generates an exact 50:50 distribution:
-        - 50% Long-Tail Discoveries (lesser-known, lower popularity, high quality)
-        - 50% Highly Rated Movies (critically acclaimed audience favorites)
-        Guarantees zero duplicates across both sets.
+        Generates a naturally mixed recommendation feed focused on long-tail discovery.
+        Internally balances ~60% long-tail + ~40% highly-rated, interleaved seamlessly.
+        No algorithm labels exposed.
         """
         watched_set = set(user_watched_ids or [])
         watched_set.update(user_ratings.keys())
@@ -130,7 +295,10 @@ class HybridMovieRecommender:
             all_movie_ids=all_movie_ids
         )
 
-        half_target = target_count // 2
+        # Long-tail focused: 60% long-tail, 40% acclaimed
+        lt_target = int(target_count * 0.6)
+        hr_target = target_count - lt_target
+
         tail_candidates = []
         high_rated_candidates = []
 
@@ -155,69 +323,96 @@ class HybridMovieRecommender:
 
             cat = row.get('long_tail_category')
             pop = float(row.get('popularity_score', 0))
+            rc = int(row.get('rating_count', 0))
 
-            # Group A: Long-Tail Candidates (lesser-known, lower popularity <= 45%, high quality)
-            if (cat in ['LONG_TAIL', 'MID_TAIL'] or pop <= 45.0) and b_rating >= 3.35:
-                # Ranking score prioritizes quality + relevance + rarity
-                rank_score = 0.40 * (b_rating / 5.0) + 0.35 * cand['pref_score'] + 0.25 * ((100 - pop) / 100.0)
-                cand['rank_score'] = rank_score
-                cand['match_score'] = int(np.clip(rank_score * 100, 65, 98))
-                cand['recommendation_reason'] = f"A lesser-known, highly rated film matching your interest in {', '.join(genres[:2])}."
+            # Long-Tail: lesser-known movies (low popularity, mid-tail/long-tail) with decent quality
+            if (cat in ['LONG_TAIL', 'MID_TAIL'] or pop <= 40.0 or rc < self.p50) and b_rating >= 3.3:
+                # Prioritize quality + relevance + rarity
+                rank_score = 0.35 * (b_rating / 5.0) + 0.35 * cand['pref_score'] + 0.30 * ((100 - pop) / 100.0)
+                cand['_rank'] = rank_score
                 tail_candidates.append(cand)
 
-            # Group B: Highly Rated Candidates (Bayesian rating >= 3.75, high community consensus)
-            if b_rating >= 3.75:
-                # Ranking score prioritizes high quality + user match
-                rank_score = 0.55 * (b_rating / 5.0) + 0.45 * cand['pref_score']
-                cand['rank_score'] = rank_score
-                cand['match_score'] = int(np.clip(rank_score * 100, 70, 99))
-                cand['recommendation_reason'] = f"Critically acclaimed with an outstanding {b_rating:.1f}/5.0 audience rating."
+            # Highly Rated: strong quality + sufficient ratings for consensus
+            if b_rating >= 3.75 and rc >= self.p25:
+                rank_score = 0.50 * (b_rating / 5.0) + 0.50 * cand['pref_score']
+                cand['_rank'] = rank_score
                 high_rated_candidates.append(cand)
 
-        # Sort each pool descending
-        tail_candidates.sort(key=lambda x: x['rank_score'], reverse=True)
-        high_rated_candidates.sort(key=lambda x: x['rank_score'], reverse=True)
+        # Sort each pool
+        tail_candidates.sort(key=lambda x: x['_rank'], reverse=True)
+        high_rated_candidates.sort(key=lambda x: x['_rank'], reverse=True)
 
-        selected_tail: List[Dict[str, Any]] = []
-        selected_high_rated: List[Dict[str, Any]] = []
+        selected: List[Dict[str, Any]] = []
         used_ids = set()
 
-        # Select 10 long-tail movies
+        # Pick long-tail candidates
+        lt_selected = []
         for c in tail_candidates:
             if c['movieId'] not in used_ids:
-                selected_tail.append(c)
+                lt_selected.append(c)
                 used_ids.add(c['movieId'])
-                if len(selected_tail) >= half_target:
+                if len(lt_selected) >= lt_target:
                     break
 
-        # Select 10 highly-rated movies without duplication
+        # Pick highly-rated candidates (no duplicates)
+        hr_selected = []
         for c in high_rated_candidates:
             if c['movieId'] not in used_ids:
-                selected_high_rated.append(c)
+                hr_selected.append(c)
                 used_ids.add(c['movieId'])
-                if len(selected_high_rated) >= half_target:
+                if len(hr_selected) >= hr_target:
                     break
 
-        # Interleave 1:1 for balanced mixed feed (total 20)
-        mixed_feed = []
-        max_len = max(len(selected_tail), len(selected_high_rated))
-        for idx in range(max_len):
-            if idx < len(selected_tail):
-                mixed_feed.append(selected_tail[idx])
-            if idx < len(selected_high_rated):
-                mixed_feed.append(selected_high_rated[idx])
+        # Interleave: 2 long-tail, 1 highly-rated pattern for natural mix
+        lt_idx, hr_idx = 0, 0
+        while lt_idx < len(lt_selected) or hr_idx < len(hr_selected):
+            # Add up to 2 long-tail
+            for _ in range(2):
+                if lt_idx < len(lt_selected):
+                    m = lt_selected[lt_idx]
+                    m.pop('_rank', None)
+                    selected.append(m)
+                    lt_idx += 1
+            # Add 1 highly-rated
+            if hr_idx < len(hr_selected):
+                m = hr_selected[hr_idx]
+                m.pop('_rank', None)
+                selected.append(m)
+                hr_idx += 1
 
+        return selected[:target_count]
+
+    # Keep old method name for backwards compat
+    def get_balanced_50_50_recommendations(
+        self,
+        user_genres: List[str],
+        user_ratings: Dict[int, float],
+        user_favourite_ids: List[int],
+        user_watched_ids: List[int],
+        target_count: int = 20
+    ) -> Dict[str, List[Dict[str, Any]]]:
+        """
+        Backward-compatible: returns the feed in the old format.
+        Internally uses the new long-tail focused algorithm.
+        """
+        mixed = self.get_long_tail_recommendations(
+            user_genres=user_genres,
+            user_ratings=user_ratings,
+            user_favourite_ids=user_favourite_ids,
+            user_watched_ids=user_watched_ids,
+            target_count=target_count
+        )
         return {
-            "long_tail_discoveries": selected_tail,
-            "highly_rated_movies": selected_high_rated,
-            "mixed_feed": mixed_feed
+            "long_tail_discoveries": [],
+            "highly_rated_movies": [],
+            "mixed_feed": mixed
         }
 
     def get_underrated_movies(
         self,
         genre: Optional[str] = None,
-        min_quality: float = 3.65,
-        top_k: int = 15
+        min_quality: float = 3.5,
+        top_k: int = 30
     ) -> List[Dict[str, Any]]:
         filtered = self.movies_df[
             (self.movies_df['is_underrated'] == True) &
@@ -232,8 +427,6 @@ class HybridMovieRecommender:
         results = []
         for _, row in sorted_df.head(top_k).iterrows():
             card = self._format_movie_card(row.to_dict())
-            card['match_score'] = int(np.clip(card.get('discovery_score', 80), 75, 96))
-            card['recommendation_reason'] = f"A high-quality, lesser-known title ({card['bayesian_rating']:.1f}/5.0) overlooked by mainstream viewers."
             results.append(card)
         return results
 
@@ -244,7 +437,6 @@ class HybridMovieRecommender:
             long_tail_only=False,
             min_bayesian_rating=3.2
         )
-        # Format cleanly without badges
         return [self._format_movie_card(s) for s in sims]
 
     def get_hidden_gems_by_mood(self, mood: str, top_k: int = 15) -> List[Dict[str, Any]]:
@@ -269,7 +461,5 @@ class HybridMovieRecommender:
 
         results = []
         for c in matching[:top_k]:
-            c['match_score'] = int(np.clip(c['bayesian_rating'] * 19, 72, 97))
-            c['recommendation_reason'] = f"Curated title matching your selected mood."
             results.append(c)
         return results

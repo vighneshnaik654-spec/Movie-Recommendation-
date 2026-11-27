@@ -16,14 +16,25 @@ api.interceptors.request.use((config) => {
 });
 
 export const movieService = {
+  // Recommendation feed (long-tail focused, mixed)
+  getRecommendationFeed: (params = {}) => api.get('/recommendations/feed', { params }),
+  // Backward compat alias
   getBalancedFeed: (params = {}) => api.get('/recommendations/feed', { params }),
-  getLongTail: (params = {}) => api.get('/recommendations/long-tail', { params }),
-  getHighlyRated: (params = {}) => api.get('/recommendations/highly-rated', { params }),
-  getByGenre: (genre, topK = 12) => api.get(`/recommendations/genre/${genre}`, { params: { top_k: topK } }),
+
+  // Browse full catalog (27K+ movies with pagination)
+  browseCatalog: (params = {}) => api.get('/movies/browse', { params }),
+
+  // Genre-specific browsing (all movies in genre, paginated)
+  browseGenre: (genre, params = {}) => api.get(`/movies/genre/${genre}`, { params }),
+
+  // Recommendation genre (underrated picks for a genre)
+  getByGenre: (genre, topK = 30) => api.get(`/recommendations/genre/${genre}`, { params: { top_k: topK } }),
+
   getSimilar: (movieId, topK = 12) => api.get(`/recommendations/similar/${movieId}`, { params: { top_k: topK } }),
   getMovieDetails: (movieId) => api.get(`/movies/${movieId}`),
-  searchMovies: (query) => api.get('/movies/search', { params: { q: query } }),
+  searchMovies: (query, limit = 20) => api.get('/movies/search', { params: { q: query, limit } }),
   getGenres: () => api.get('/movies/genres'),
+  getCatalogStats: () => api.get('/movies/stats'),
   getMoods: () => api.get('/movies/moods'),
   getEvaluationMetrics: () => api.get('/analytics/evaluation'),
   sendChatMessage: (message, history = []) => api.post('/chat', { message, history }),

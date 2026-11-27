@@ -50,11 +50,13 @@ Where:
 - $m$: Smoothing minimum rating threshold ($m = 10.0$).
 - $C$: Global mean rating across the entire MovieLens dataset ($C = 3.526$).
 
-### B. Power-Law Empirical Classification
-Movies are segmented using empirical percentile cutoffs of community interaction frequencies:
+### B. Popularity & Empirical Classification
+Popularity is computed strictly from **rating counts** (`rating_count`) in the MovieLens dataset — never from average ratings alone — using empirical percentile thresholds (`p25`, `p50`, `p75`, `p90`):
 - **Head (Top 20% by rating count):** $> 346$ ratings (mainstream blockbusters).
 - **Mid-Tail (Middle 60% by rating count):** Between $2$ and $346$ ratings.
 - **Long-Tail (Bottom 20% by rating count):** $\le 2$ ratings.
+
+The primary recommendation feed (`Recommended for You`) internally targets a **long-tail focused balance** (~60% lesser-known long-tail/mid-tail films and ~40% highly rated films with `bayesian_rating >= 3.75` and `rating_count >= p25`), interleaved naturally without exposing technical classification labels in the UI. The full catalog of **27,278 movies** is browsable via `/discover` and `/genres`.
 
 ### C. Discovery Score Formulation
 The discovery score balances high Bayesian quality with rarity:
