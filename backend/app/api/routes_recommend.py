@@ -1,6 +1,7 @@
 import asyncio
 from typing import List, Optional, Dict, Any
 from fastapi import APIRouter, Depends, Query
+from starlette.concurrency import run_in_threadpool
 
 from app.core.database import db_get_favourites, db_get_watched, db_get_ratings
 from app.core.auth import get_current_user
@@ -9,6 +10,7 @@ from app.engine.hybrid_recommender import HybridMovieRecommender
 from app.services.tmdb_service import tmdb_service
 
 router = APIRouter(prefix="/recommendations", tags=["Recommendations Engine"])
+METADATA_LOOKUP_TIMEOUT_SECONDS = 2.5
 
 
 async def enrich_cards(cards: List[dict]) -> List[dict]:
@@ -16,12 +18,24 @@ async def enrich_cards(cards: List[dict]) -> List[dict]:
     Concurrently resolves posters and synopses with persistent caching.
     """
     async def _enrich_single(c):
-        meta = await tmdb_service.fetch_movie_metadata(
-            movie_id=c['movieId'],
-            clean_title=c['clean_title'],
-            year=c.get('year'),
-            genres=c.get('genres')
-        )
+        try:
+            meta = await asyncio.wait_for(
+                tmdb_service.fetch_movie_metadata(
+                    movie_id=c['movieId'],
+                    clean_title=c['clean_title'],
+                    year=c.get('year'),
+                    genres=c.get('genres')
+                ),
+                timeout=METADATA_LOOKUP_TIMEOUT_SECONDS
+            )
+        except Exception:
+            # Keep the feed responsive if a metadata provider is unavailable.
+            meta = {
+                "poster_url": tmdb_service.get_clean_fallback_poster(
+                    c['clean_title'], c.get('year'), c.get('genres')
+                ),
+                "overview": ""
+            }
         c['poster_url'] = meta['poster_url']
         c['overview'] = meta.get('overview', '')
         return c
@@ -63,12 +77,15 @@ async def get_recommendation_feed(
     if not user_genres and not user_favs:
         user_genres = ["Sci-Fi", "Drama", "Thriller"]
 
-    recommendations = engine.get_long_tail_recommendations(
-        user_genres=user_genres,
-        user_ratings=user_ratings,
-        user_favourite_ids=user_favs,
-        user_watched_ids=user_watched,
-        target_count=count
+    # Recommendation scoring uses synchronous NumPy/pandas work across the full
+    # catalog. Run it in a worker thread so it doesn't block other API requests.
+    recommendations = await run_in_threadpool(
+        engine.get_long_tail_recommendations,
+        user_genres,
+        user_ratings,
+        user_favs,
+        user_watched,
+        count
     )
 
     enriched = await enrich_cards(recommendations)

@@ -302,28 +302,53 @@ class HybridMovieRecommender:
         tail_candidates = []
         high_rated_candidates = []
 
-        for i, row in self.movies_df.iterrows():
-            m_id = int(row['movieId'])
+        # Pull the columns used below into arrays so the hot loop doesn't build
+        # a pandas Series for every one of the 27K+ catalog rows.
+        movie_ids = self.movies_df['movieId'].to_numpy()
+        bayesian_ratings = self.movies_df['bayesian_rating'].to_numpy()
+        genres_by_movie = self.movies_df['genres_list'].tolist()
+        categories = self.movies_df['long_tail_category'].to_numpy()
+        popularity_scores = self.movies_df['popularity_score'].to_numpy()
+        rating_counts = self.movies_df['rating_count'].to_numpy()
+        titles = self.movies_df['title'].to_numpy()
+        clean_titles = self.movies_df['clean_title'].to_numpy()
+        years = self.movies_df['year'].to_numpy()
+        avg_ratings = self.movies_df['avg_rating'].to_numpy()
+
+        for i, (raw_id, raw_rating, genres, cat, raw_pop, raw_count) in enumerate(zip(
+            movie_ids, bayesian_ratings, genres_by_movie, categories,
+            popularity_scores, rating_counts
+        )):
+            m_id = int(raw_id)
             if m_id in watched_set:
                 continue
 
-            b_rating = float(row.get('bayesian_rating', 0.0))
+            b_rating = float(raw_rating)
             if b_rating < 3.2:
                 continue
 
             # Combined preference score
             pref = 0.55 * float(content_scores[i]) + 0.45 * float(cf_scores[i])
-            genres = row.get('genres_list', [])
             overlap = sum(1 for g in genres if g in user_genres)
             if overlap > 0:
                 pref += 0.12 * min(overlap, 3)
 
-            cand = self._format_movie_card(row.to_dict())
+            year = years[i]
+            cand = {
+                "movieId": m_id,
+                "title": str(titles[i]),
+                "clean_title": str(clean_titles[i]),
+                "year": int(year) if pd.notnull(year) else None,
+                "genres": genres,
+                "avg_rating": float(avg_ratings[i]),
+                "bayesian_rating": b_rating,
+                "rating_count": int(raw_count),
+                "popularity_score": float(raw_pop),
+            }
             cand['pref_score'] = min(1.0, pref)
 
-            cat = row.get('long_tail_category')
-            pop = float(row.get('popularity_score', 0))
-            rc = int(row.get('rating_count', 0))
+            pop = float(raw_pop)
+            rc = int(raw_count)
 
             # Long-Tail: lesser-known movies (low popularity, mid-tail/long-tail) with decent quality
             if (cat in ['LONG_TAIL', 'MID_TAIL'] or pop <= 40.0 or rc < self.p50) and b_rating >= 3.3:

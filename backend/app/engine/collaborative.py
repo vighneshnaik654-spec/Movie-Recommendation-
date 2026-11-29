@@ -176,14 +176,17 @@ class CollaborativeFilteringRecommender:
             if norm > 0:
                 user_vector /= norm
 
-        # Compute dot product for every movie in all_movie_ids
+        # Map catalog IDs to latent-factor rows once, then score them in one
+        # vectorized operation instead of calling NumPy once per movie.
         scores = np.zeros(len(all_movie_ids), dtype=np.float32)
         if total_weight > 0:
-            for i, mid in enumerate(all_movie_ids):
-                if mid in self.movie_id_to_idx:
-                    m_idx = self.movie_id_to_idx[mid]
-                    # Cosine sim in latent space: range [-1, 1], scale to [0, 1]
-                    raw_sim = float(np.dot(user_vector, self.movie_factors[m_idx]))
-                    scores[i] = max(0.0, (raw_sim + 1.0) / 2.0)
+            factor_indices = np.fromiter(
+                (self.movie_id_to_idx.get(mid, -1) for mid in all_movie_ids),
+                dtype=np.int64,
+                count=len(all_movie_ids)
+            )
+            valid = factor_indices >= 0
+            raw_similarities = self.movie_factors[factor_indices[valid]] @ user_vector
+            scores[valid] = np.maximum(0.0, (raw_similarities + 1.0) / 2.0)
 
         return scores
